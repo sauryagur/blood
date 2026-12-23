@@ -1,0 +1,4 @@
+.blood/
+/fixtures/package/src/broken.blood
+/fixtures/package/src/helix-package.log
+/fixtures/workspace/app/src/helix-workspace.log

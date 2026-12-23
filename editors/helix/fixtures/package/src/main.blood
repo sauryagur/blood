@@ -1,0 +1,15 @@
+namespace demo
+
+@derive(Copy)
+priv struct Item {
+    priv value: u8
+}
+
+priv fn read(item: Item) -> u8 {
+    let result = item.value
+    result
+}
+
+pub fn main() -> u8 {
+    read(Item { value: 1 })
+}

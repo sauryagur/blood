@@ -10,6 +10,7 @@ Syntax grammars and editor extensions for Blood.
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
 | `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`) and `nvim-treesitter` setup instructions (`README.md`). |
+| `editors/helix/` | [Helix setup](helix/README.md) for the pinned Tree-sitter grammar and native `blood lsp` server. |
 
 ## Tree-sitter
 

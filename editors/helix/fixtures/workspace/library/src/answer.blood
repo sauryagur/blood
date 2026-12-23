@@ -1,0 +1,4 @@
+namespace library
+
+/// Return the sample value for the workspace demo.
+pub fn answer() -> u8 { 42 }
