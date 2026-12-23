@@ -1,0 +1,219 @@
+namespace sarvam
+
+/// Explicit provider endpoint and credential. Construct with a provider preset.
+pub struct Client {
+    priv url: str,
+    priv credential: str,
+    priv bearer: bool,
+}
+
+/// Uses Sarvam Chat Completions V2 and its subscription-key header.
+pub fn Client.sarvam(subscription_key: str) -> Client {
+    Client {
+        url: "https://api.sarvam.ai/v2/chat/completions",
+        credential: subscription_key.clone(),
+        bearer: false,
+    }
+}
+
+/// Uses a trusted OpenAI-compatible API base, including its version path, with bearer auth.
+/// For example, pass "https://api.openai.com/v1" for OpenAI.
+pub fn Client.openai(base_url: str, token: str) -> Client {
+    let end: u64 = base_url.len()
+    while end > 0u64 && base_url.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let base: str = base_url[0..end]
+    Client { url: "$base/chat/completions", credential: token.clone(), bearer: true }
+}
+
+/// Shared Chat Completions request. Use JSON values for provider message objects,
+/// function tools and tool choice.
+@derive(std.Json)
+pub struct Request {
+    pub model: str,
+    pub messages: Vec<std.json.Value>,
+    @std.Json(omit_empty)
+    pub tools: Vec<std.json.Value> = [],
+    @std.Json(omit_empty)
+    pub tool_choice: Option<std.json.Value> = .None,
+}
+
+/// Builds a text-only message. For assistant tool calls and tool results, supply
+/// the provider message object in Request.messages.
+pub fn message(role: str, content: str) -> std.json.Value {
+    let value = std.json.object()
+    value.push("role", std.json.Value.Str { value: role.clone() })
+    value.push("content", std.json.Value.Str { value: content.clone() })
+    value.finish()
+}
+
+/// Function arguments are the provider's JSON-encoded string. Validate them
+/// against the chosen function's schema before using them.
+@derive(std.Json)
+pub struct FunctionCall {
+    pub name: str,
+    pub arguments: str,
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub r#type: str,
+    pub function: FunctionCall,
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub role: str,
+    pub content: Option<str> = .None,
+    pub tool_calls: Option<Vec<ToolCall>> = .None,
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub index: u64,
+    pub message: Reply,
+    pub finish_reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Completion {
+    pub id: str,
+    pub model: str,
+    pub choices: Vec<Choice>,
+}
+
+/// Any field may arrive piecemeal. Append fragments in stream order.
+@derive(std.Json)
+pub struct FunctionDelta {
+    pub name: Option<str> = .None,
+    pub arguments: Option<str> = .None,
+}
+
+/// Use both choice index and tool index to associate fragments across chunks.
+@derive(std.Json)
+pub struct ToolDelta {
+    pub index: u64,
+    pub id: Option<str> = .None,
+    pub r#type: Option<str> = .None,
+    pub function: Option<FunctionDelta> = .None,
+}
+
+@derive(std.Json)
+pub struct Delta {
+    pub role: Option<str> = .None,
+    pub content: Option<str> = .None,
+    pub tool_calls: Option<Vec<ToolDelta>> = .None,
+}
+
+@derive(std.Json)
+pub struct ChunkChoice {
+    pub index: u64,
+    pub delta: Delta,
+    pub finish_reason: Option<str> = .None,
+}
+
+/// Some events carry no choices, such as a final usage event.
+@derive(std.Json)
+pub struct Chunk {
+    pub choices: Vec<ChunkChoice>,
+}
+
+/// Failures from a single chat request.
+pub enum Error {
+    InvalidCredential,
+    InvalidBaseUrl,
+    Transport { cause: http.ClientError },
+    HttpStatus { status: u16 },
+    ResponseTooLarge { max: u64 },
+    InvalidJson { cause: std.json.Bad },
+    InvalidEventStream { at: u64 },
+    UnexpectedEnd,
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    @std.Json(flatten)
+    priv request: Request,
+    priv stream: bool,
+}
+
+priv fn prepare(client: Client, request: Request, streaming: bool) -> http.ClientRequest fails { Error } {
+    if client.credential.is_empty() { fail .InvalidCredential }
+    if client.url.contains("?") || client.url.contains("#") { fail .InvalidBaseUrl }
+    let payload = std.json.encode(WireRequest { request: request.clone(), stream: streaming })
+    let req = http.ClientRequest.post(client.url).with_json_body(payload)
+    let accept: str = if streaming { "text/event-stream" } else { "application/json" }
+    let req = try {
+        req.with_header("Accept", accept)?.with_header("Connection", "close")?
+    } catch { _ => fail Error.InvalidCredential }
+    let req = if streaming { req.with_timeout(http.ClientTimeout.streaming()) } else { move req }
+    try {
+        if client.bearer {
+            req.with_bearer(client.credential)?
+        } else {
+            req.with_header("api-subscription-key", client.credential)?
+        }
+    } catch {
+        _ => fail Error.InvalidCredential,
+    }
+}
+
+priv fn open_body(req: http.ClientRequest) -> http.BodyHandle needs { http.Client } fails { Error } {
+    let opened = http.Client.open(req) catch { cause => fail Error.Transport { cause } }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status >= 300u16 {
+        http.Client.close_body_quiet(move body)
+        fail .HttpStatus { status }
+    }
+    move body
+}
+
+priv fn read_body(mut body: http.BodyHandle) -> http.ClientBodyChunk needs { http.Client } fails { Error } {
+    http.Client.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) catch {
+        cause => fail Error.Transport { cause },
+    }
+}
+
+/// Sends one POST and decodes its successful JSON response.
+pub fn Client.complete(client: Client, request: Request) -> Completion needs { http.Client } fails { Error } {
+    let req = prepare(client, request, false)?
+    let body = open_body(req)?
+    defer http.Client.close_body_quiet(move body)
+
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk = read_body(mut body)?
+        if chunk.data.len() > req.max_response_bytes - bytes.len() {
+            fail .ResponseTooLarge { max: req.max_response_bytes }
+        }
+        bytes.push_bytes(chunk.data.view_of())
+        if chunk.done { break }
+    }
+    std.json.decode_bytes<Completion>(bytes.view_of()) catch { cause => fail Error.InvalidJson { cause } }
+}
+
+/// Sends one POST and calls on_chunk immediately for each decoded SSE payload.
+/// Success requires a dispatched [DONE] event. A failure can follow earlier chunks.
+pub fn Client.stream(client: Client, request: Request, on_chunk: |Chunk| -> ()) needs { http.Client } fails { Error } {
+    let req = prepare(client, request, true)?
+    let body = open_body(req)?
+    defer http.Client.close_body_quiet(move body)
+
+    let parser = http.SseParser.new()
+    loop {
+        let bytes = read_body(mut body)?
+        let at: u64 = 0u64
+        loop {
+            let event = parser.step(bytes.data.view_of(), mut at) catch {
+                http.BadReply { at } => fail Error.InvalidEventStream { at },
+            }
+            let .Some(event) = event else { break }
+            if event.data == "[DONE]" { return }
+            let chunk = std.json.decode<Chunk>(event.data) catch { cause => fail Error.InvalidJson { cause } }
+            on_chunk(chunk)
+        }
+        if bytes.done { fail .UnexpectedEnd }
+    }
+}

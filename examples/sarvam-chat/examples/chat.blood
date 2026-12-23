@@ -1,0 +1,92 @@
+namespace chat_example
+
+priv fn write(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn show_error(error: sarvam.Error) needs { std.sys.Stdio } {
+    let detail: str = match error {
+        .InvalidCredential => "Invalid credential",
+        .InvalidBaseUrl => "Invalid base URL",
+        .Transport { .. } => "HTTP transport failed",
+        .HttpStatus { status } => "Provider returned HTTP $status",
+        .ResponseTooLarge { max } => "Completion exceeded $max bytes",
+        .InvalidJson { .. } => "Invalid completion JSON",
+        .InvalidEventStream { .. } => "Invalid event stream",
+        .UnexpectedEnd => "Stream ended before [DONE]",
+    }
+    std.sys.Stdio.eprintln(detail)
+}
+
+priv fn print_stream(client: sarvam.Client, request: sarvam.Request) -> bool
+    needs { http.Client, std.sys.Stdio }
+    fails { sarvam.Error } {
+    let output_ok: bool = true
+    client.stream(request) { chunk =>
+        for choice in chunk.choices {
+            if choice.delta.content is .Some(text) {
+                if output_ok { output_ok = write(text) }
+            }
+        }
+    }?
+    output_ok && write("\n")
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    if args.len() < 3u64 || args.len() > 4u64 {
+        std.sys.Stdio.eprintln("Usage: chat (sarvam|openai|loopback) MODEL PROMPT [BASE_URL]")
+        return 2
+    }
+    let provider = args[0]
+    let config = http.ClientReactorConfig.default().with_max_idle_per_host(0u64)
+    let client: sarvam.Client = match provider {
+        "sarvam" => {
+            if args.len() != 3u64 { return 2 }
+            let .Some(key) = std.sys.Env.var("SARVAM_API_KEY") else {
+                std.sys.Stdio.eprintln("Set SARVAM_API_KEY")
+                return 2
+            }
+            sarvam.Client.sarvam(key)
+        },
+        "openai" => {
+            let .Some(key) = std.sys.Env.var("OPENAI_API_KEY") else {
+                std.sys.Stdio.eprintln("Set OPENAI_API_KEY")
+                return 2
+            }
+            let base: str = args.get_cloned(3u64) ?? "https://api.openai.com/v1"
+            sarvam.Client.openai(base, key)
+        },
+        "loopback" => {
+            let .Some(base) = args.get_cloned(3u64) else { return 2 }
+            let parsed = try http.parse_url(base)
+            if !(parsed is .Ok(url) && url.scheme is http.Scheme.Http && url.host == "127.0.0.1") {
+                std.sys.Stdio.eprintln("Loopback requires an http://127.0.0.1:PORT base")
+                return 2
+            }
+            config = config.with_allow_http(true).with_allow_private_ips(true)
+            sarvam.Client.openai(base, "dummy-openai")
+        },
+        _ => {
+            std.sys.Stdio.eprintln("Use sarvam, openai, or loopback")
+            return 2
+        },
+    }
+    let request = sarvam.Request { model: args[1].clone(), messages: [sarvam.message("user", args[2])] }
+    provide { http.DnsLookup, http.Client.Reactor(config) } {
+        let ok = print_stream(client, request) catch { error => { show_error(error); false } }
+        if ok { 0 } else { 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        run(std.os.args())
+    }
+}
